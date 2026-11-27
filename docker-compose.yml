@@ -1,0 +1,14 @@
+services:
+  whook:
+    build: .
+    container_name: whook-pro
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    env_file:
+      - .env
+    volumes:
+      - ./accounts.json:/app/accounts.json:ro
+      - ./risk_config.json:/app/risk_config.json
+      - ./whook_journal.db:/app/whook_journal.db
+      - ./logs:/app/logs

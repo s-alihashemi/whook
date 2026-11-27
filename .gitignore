@@ -34,3 +34,8 @@ config.json
 bitmart.log
 ascendex.log
 gserver.rdp
+
+.env
+risk_config.json
+whook_journal.db
+.pytest_cache/

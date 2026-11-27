@@ -14,6 +14,11 @@ from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
 from pprint import pprint
 
+from dashboard import create_dashboard_blueprint
+from journal import TradeJournal
+from notifier import AlertNotifier
+from risk_guard import RiskGuard
+
 
 def fixVersionFormat( version )->str:
     vl = version.split(".")
@@ -2272,6 +2277,16 @@ if( len(accounts) == 0 ):
 
 # define the webhook server
 app = Flask(__name__)
+risk_guard = RiskGuard()
+trade_journal = TradeJournal()
+alert_notifier = AlertNotifier()
+app.register_blueprint(
+    create_dashboard_blueprint(
+        risk_guard,
+        trade_journal,
+        accounts_provider=lambda: accounts,
+    )
+)
 # silencing flask useless spam
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
@@ -2288,26 +2303,56 @@ if USE_PROXY == True:
 def webhook():
 
     if request.method == 'POST':
-        content_type = request.headers.get('Content-Type')
-        if content_type == 'application/json':
-            data = request.get_json()
+        content_type = (request.headers.get('Content-Type') or '').lower()
+        provided_secret = request.headers.get('X-Webhook-Secret') or request.args.get('secret')
+
+        if 'application/json' in content_type:
+            data = request.get_json(silent=True) or {}
 
             if data and 'update_id' in data:  # Typical key in Telegram bot updates
-                # Extract message text and chat ID
                 if 'message' in data:
                     chat_id = data['message']['chat']['id']
                     message = data['message']['text']
-                    # Log the received message
                     print( "Received message from chat_id", chat_id, ':', message )
                 return 'Telegram message processed', 200
 
-            # we received a json of unknown source
-            return 'success', 200
-        
-        # Standard alert
-        data = request.get_data(as_text=True)
-        Alert(data)
-        return 'success', 200
+            if not provided_secret and isinstance(data, dict):
+                provided_secret = data.get('secret')
+
+            alert_text = str(data.get('alert') or data.get('message') or '').strip() if isinstance(data, dict) else ''
+            if not alert_text:
+                return jsonify({'status': 'ignored', 'reason': 'No alert payload found in JSON body.'}), 200
+        else:
+            alert_text = request.get_data(as_text=True)
+
+        if not risk_guard.verify_secret(provided_secret):
+            return jsonify({'status': 'unauthorized', 'reason': 'Invalid webhook secret.'}), 401
+
+        decision = risk_guard.evaluate(alert_text)
+        trade_journal.record(
+            source_ip=request.remote_addr or 'unknown',
+            symbol=decision.summary.get('symbol', ''),
+            command=decision.summary.get('command', ''),
+            leverage=decision.summary.get('leverage'),
+            notional_usd=decision.summary.get('notional_usd'),
+            decision=decision.status,
+            reason=decision.reason,
+            dry_run=decision.dry_run,
+            raw_alert=alert_text,
+        )
+        alert_notifier.notify(
+            decision.status,
+            f"{decision.summary.get('symbol', '-')} {decision.summary.get('command', '-')} | {decision.reason}",
+        )
+
+        if not decision.allowed:
+            return jsonify({'status': decision.status.lower(), 'reason': decision.reason, 'summary': decision.summary}), 200
+
+        if decision.dry_run:
+            return jsonify({'status': 'dry_run', 'reason': decision.reason, 'summary': decision.summary}), 200
+
+        Alert(alert_text)
+        return jsonify({'status': 'executed', 'summary': decision.summary}), 200
     
     if request.method == 'GET':
         # https://0.0.0.0/whook
